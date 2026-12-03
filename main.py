@@ -1075,7 +1075,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             json_data = asyncio.run(spider.get_douyu_info_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=douyu_cookie))
                             port_info = asyncio.run(stream.get_douyu_stream_url(
-                                json_data, video_quality=record_quality, cookies=douyu_cookie, proxy_addr=proxy_address
+                                json_data, video_quality=record_quality, douyu_quality=douyu_video_quality, cookies=douyu_cookie, proxy_addr=proxy_address
                             ))
 
                     elif record_url.find("https://www.yy.com/") > -1:
@@ -2266,6 +2266,7 @@ while True:
     clean_emoji = options.get(read_config_value(config, '录制设置', '是否去除名称中的表情符号', "是"), True)
     video_save_type = read_config_value(config, '录制设置', '视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频', "ts")
     video_record_quality = read_config_value(config, '录制设置', '原画|超清|高清|标清|流畅', "原画")
+    douyu_video_quality = read_config_value(config, '录制设置', '斗鱼清晰度(蓝光|超清|高清)', "超清")
     use_proxy = options.get(read_config_value(config, '录制设置', '是否使用代理ip(是/否)', "是"), False)
     proxy_addr_bak = read_config_value(config, '录制设置', '代理地址', "")
     proxy_addr = None if not use_proxy else proxy_addr_bak

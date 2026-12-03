@@ -300,7 +300,8 @@ async def get_huya_stream_url(json_data: dict, video_quality: str) -> dict:
 
 
 @trace_error_decorator
-async def get_douyu_stream_url(json_data: dict, video_quality: str, cookies: str, proxy_addr: str) -> dict:
+async def get_douyu_stream_url(json_data: dict, video_quality: str, cookies: str, proxy_addr: str,
+                              douyu_quality: str = None) -> dict:
     if not json_data["is_live"]:
         return json_data
 
@@ -315,8 +316,15 @@ async def get_douyu_stream_url(json_data: dict, video_quality: str, cookies: str
 
     rid = str(json_data["room_id"])
     json_data.pop("room_id")
-    rate = video_quality_options.get(video_quality, '0')
-    flv_data = await get_douyu_stream_data(rid, rate, cookies=cookies, proxy_addr=proxy_addr)
+    # 斗鱼单独设置清晰度：登录状态下"蓝光"会下发 4K 流，而部分直播间的 4K H.264 流是成批断续推送的（录出来一卡一卡），
+    # 所以默认用"超清"；所选清晰度不可用时自动退回蓝光。
+    rate = video_quality_options.get(douyu_quality or video_quality, video_quality_options.get(video_quality, '0'))
+    try:
+        flv_data = await get_douyu_stream_data(rid, rate, cookies=cookies, proxy_addr=proxy_addr)
+    except Exception:
+        if rate == '0':
+            raise
+        flv_data = await get_douyu_stream_data(rid, '0', cookies=cookies, proxy_addr=proxy_addr)
     flv_data = flv_data.get('data') if isinstance(flv_data, dict) else None
     rtmp_url = (flv_data or {}).get('rtmp_url')
     rtmp_live = (flv_data or {}).get('rtmp_live')
