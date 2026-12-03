@@ -778,23 +778,31 @@ def direct_download_stream(source_url: str, save_path: str, record_name: str, li
         return False
 
 
+def remember_danmaku_room(record_url: str, json_data) -> None:
+    """记下房间真实 room_id 供弹幕抓取使用（stream.get_*_stream_url 会把 room_id 从 json_data 中移除）。"""
+    if danmaku_enabled and isinstance(json_data, dict) and json_data.get('room_id'):
+        danmaku_room_ids[record_url] = str(json_data['room_id'])
+
+
 def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, save_type: str,
                      script_command: str | None = None) -> bool:
     save_file_path = ffmpeg_command[-1]
 
-    # 抖音弹幕抓取：与 ffmpeg 录制并行，录制结束时一起收尾
+    # 弹幕抓取（抖音 / B站 / 斗鱼）：与 ffmpeg 录制并行，录制结束时一起收尾
     danmaku_key = None
-    if danmaku_enabled and 'douyin.com' in record_url:
+    danmaku_platform = danmaku.danmaku_platform(record_url) if danmaku_enabled else ''
+    if danmaku_platform:
         danmaku_room_id = danmaku_room_ids.get(record_url)
         if danmaku_room_id:
             danmaku_key = save_file_path
             threading.Thread(
-                target=danmaku.start_danmaku,
+                target=danmaku.start_danmaku_for,
                 kwargs={
+                    'platform': danmaku_platform,
                     'room_id': danmaku_room_id,
                     'save_file_path': save_file_path,
                     'anchor_name': record_name.split(' ', maxsplit=1)[-1],
-                    'cookie': dy_cookie,
+                    'cookie': dy_cookie if danmaku_platform == '抖音' else (bili_cookie if danmaku_platform == 'B站' else ''),
                     'formats': danmaku_formats.split(','),
                     'sync_start': datetime.datetime.now(),
                     'subtitle_max_lines': danmaku_max_lines,
@@ -1074,6 +1082,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         with semaphore:
                             json_data = asyncio.run(spider.get_douyu_info_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=douyu_cookie))
+                            remember_danmaku_room(record_url, json_data)
                             port_info = asyncio.run(stream.get_douyu_stream_url(
                                 json_data, video_quality=record_quality, douyu_quality=douyu_video_quality, cookies=douyu_cookie, proxy_addr=proxy_address
                             ))
@@ -1090,6 +1099,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         with semaphore:
                             json_data = asyncio.run(spider.get_bilibili_room_info(
                                 url=record_url, proxy_addr=proxy_address, cookies=bili_cookie))
+                            remember_danmaku_room(record_url, json_data)
                             port_info = asyncio.run(stream.get_bilibili_stream_url(
                                 json_data, video_quality=record_quality, cookies=bili_cookie, proxy_addr=proxy_address))
 

@@ -1017,12 +1017,33 @@ def start_danmaku(room_id: str, save_file_path: str, anchor_name: str = '',
         return ok
 
 
+def danmaku_platform(record_url: str) -> str:
+    """根据直播间地址判断弹幕抓取平台（抖音 / B站 / 斗鱼），不支持的平台返回空字符串。"""
+    if 'douyin.com' in record_url:
+        return '抖音'
+    if 'bilibili.com' in record_url:
+        return 'B站'
+    if 'douyu.com' in record_url:
+        return '斗鱼'
+    return ''
+
+
+def start_danmaku_for(platform: str, room_id: str, save_file_path: str, **kwargs) -> bool:
+    """按平台启动弹幕抓取：抖音由本模块负责，B站 / 斗鱼由 danmaku_ext 负责。"""
+    if '抖音' in platform:
+        return start_danmaku(room_id, save_file_path, **kwargs)
+    from . import danmaku_ext
+    return danmaku_ext.start_live_danmaku(platform, room_id, save_file_path, **kwargs)
+
+
 def stop_danmaku(save_file_path: str) -> None:
     key = os.path.abspath(clean_base_path(save_file_path))
     with _sessions_lock:
         recorder = _sessions.pop(key, None)
     if recorder:
         recorder.stop()
+    from . import danmaku_ext
+    danmaku_ext.stop_live_danmaku(save_file_path)
 
 
 def stop_all_danmaku() -> None:
@@ -1034,6 +1055,8 @@ def stop_all_danmaku() -> None:
             recorder.stop()
         except Exception:
             pass
+    from . import danmaku_ext
+    danmaku_ext.stop_all_live_danmaku()
 
 
 if __name__ == '__main__':
