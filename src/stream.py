@@ -317,8 +317,9 @@ async def get_douyu_stream_url(json_data: dict, video_quality: str, cookies: str
     json_data.pop("room_id")
     rate = video_quality_options.get(video_quality, '0')
     flv_data = await get_douyu_stream_data(rid, rate, cookies=cookies, proxy_addr=proxy_addr)
-    rtmp_url = flv_data['data'].get('rtmp_url')
-    rtmp_live = flv_data['data'].get('rtmp_live')
+    flv_data = flv_data.get('data') if isinstance(flv_data, dict) else None
+    rtmp_url = (flv_data or {}).get('rtmp_url')
+    rtmp_live = (flv_data or {}).get('rtmp_live')
     if rtmp_live:
         flv_url = f'{rtmp_url}/{rtmp_live}'
         json_data |= {'quality': video_quality, 'flv_url': flv_url, 'record_url': flv_url}
