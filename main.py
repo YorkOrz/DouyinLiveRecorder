@@ -55,10 +55,13 @@ monitoring = 0
 running_list = []
 url_tuples_list = []
 url_comments = []
+# 录制同目录下的弹幕附属文件（与视频同名），转码/扫描视频文件时要排除
+DANMAKU_SIDECAR_EXTS = ('.ass', '.srt', '.danmaku.jsonl', '.ffmpeg-progress.log')
 text_no_repeat_url = []
 create_var = locals()
 first_start = True
 exit_recording = False
+stop_requested = False  # 收到停止请求（配置目录下出现 stop.flag）后置 True
 need_update_line_list = []
 first_run = True
 not_record_list = []
@@ -76,10 +79,12 @@ danmaku_burn = False
 danmaku_max_lines = 4
 danmaku_duration = 5.0
 danmaku_font_size = 40
+danmaku_time_offset = 0.0
 script_path = os.path.split(os.path.realpath(sys.argv[0]))[0]
 # 允许用环境变量 DLR_CONFIG_DIR 指定配置目录（不设置则用程序目录下的 config），方便多个版本共用同一份配置
 config_dir = os.environ.get('DLR_CONFIG_DIR') or f'{script_path}/config'
 config_file = f'{config_dir}/config.ini'
+stop_flag_file = f'{config_dir}/stop.flag'  # 这个文件出现 = 请求停止全部录制并退出
 url_config_file = f'{config_dir}/URL_config.ini'
 backup_dir = f'{script_path}/backup_config'
 text_encoding = 'utf-8-sig'
@@ -382,8 +387,8 @@ def ass_matching_video(ass_path: str, size: tuple[int, int] | None) -> tuple[str
     if not size:
         return ass_path, None
     jsonl_path = None
-    if ass_path.endswith('.danmaku.ass'):
-        jsonl_path = ass_path[: -len('.danmaku.ass')] + '.danmaku.jsonl'
+    if ass_path.endswith('.ass'):
+        jsonl_path = ass_path[: -len('.ass')] + '.danmaku.jsonl'
     if not jsonl_path or not os.path.exists(jsonl_path):
         return ass_path, None
     playres = (int(size[0]), int(size[1]))
@@ -393,6 +398,7 @@ def ass_matching_video(ass_path: str, size: tuple[int, int] | None) -> tuple[str
             jsonl_path, temp_path, danmaku_max_lines, danmaku_duration, danmaku_mode, playres,
             types=danmaku_types, gift_min_diamond=danmaku_gift_min_diamond,
             font_size=danmaku_font_size,
+            time_offset=danmaku_time_offset,
         )
         if written:
             return temp_path, temp_path
@@ -495,7 +501,7 @@ def post_process_segments(segment_template_path: str, is_original_delete: bool, 
     directory = os.path.dirname(segment_template_path)
     prefix = os.path.basename(segment_template_path).rsplit('_', maxsplit=1)[0]
     video_exts = ('.ts', '.flv', '.mkv', '.mp4')
-    danmaku_exts = ('.danmaku.ass', '.danmaku.srt', '.danmaku.jsonl')
+    danmaku_exts = ('.ass', '.srt', '.danmaku.jsonl', '.ffmpeg-progress.log')
 
     candidates = []
     for path in utils.get_file_paths(directory):
@@ -573,15 +579,15 @@ def scan_and_reburn_missed(download_root: str) -> None:
     now = time.time()
     for dirpath, _dirnames, filenames in os.walk(download_root):
         for name in filenames:
-            if not name.endswith('.danmaku.ass') or '.danmaku.ass.' in name:
-                continue  # 跳过按分辨率重排的临时 ass（形如 xxx.danmaku.ass.1280x720.ass）
+            if not name.endswith('.ass') or '.ass.' in name:
+                continue  # 跳过按分辨率重排的临时 ass（形如 xxx.ass.1280x720.ass）
             ass_path = os.path.join(dirpath, name)
             try:
                 if now - os.path.getmtime(ass_path) < 600:
                     continue  # 刚生成的，正常流程马上会自己烧
             except OSError:
                 continue
-            prefix_path = ass_path[:-len('.danmaku.ass')]
+            prefix_path = ass_path[:-len('.ass')]
             if not os.path.exists(prefix_path + '.danmaku.jsonl'):
                 continue
             base_name = os.path.basename(prefix_path)
@@ -779,6 +785,76 @@ def direct_download_stream(source_url: str, save_path: str, record_name: str, li
         return False
 
 
+def backfill_missing_danmaku_subtitles(download_root: str) -> None:
+    """启动时为「只有 .danmaku.jsonl、没有 .srt / .ass」的录像补生成弹幕字幕。
+
+    字幕本来在录制结束时生成，程序被强制结束（关闭窗口、任务管理器、断电）时会漏掉这一步。
+    jsonl 里每条弹幕都带有相对视频的 offset，按它重新生成即可；正在录制的场次跳过。
+    """
+    if not download_root or not os.path.isdir(download_root):
+        return
+    formats = [f.strip().lower() for f in danmaku_formats.split(',') if f.strip()]
+    if 'srt' not in formats and 'ass' not in formats:
+        return
+    time.sleep(20)  # 等启动期的录制拉起，避免和正在创建的文件抢跑
+    if exit_recording:
+        return
+    for dirpath, _dirnames, filenames in os.walk(download_root):
+        for name in filenames:
+            if not name.endswith('.danmaku.jsonl'):
+                continue
+            if exit_recording:
+                return
+            base_path = os.path.join(dirpath, name[:-len('.danmaku.jsonl')])
+            if any(os.path.exists(base_path + ext) for ext in ('.srt', '.ass')):
+                continue
+            if danmaku.is_recording(base_path + '.ts'):
+                continue  # 这一场还在录
+            try:
+                if danmaku.generate_missing_subtitles(
+                        base_path + '.danmaku.jsonl', formats=formats, time_offset=danmaku_time_offset,
+                        subtitle_max_lines=danmaku_max_lines, subtitle_duration=danmaku_duration,
+                        subtitle_mode=danmaku_mode, subtitle_types=danmaku_types,
+                        gift_min_diamond=danmaku_gift_min_diamond, subtitle_font_size=danmaku_font_size):
+                    logger.info(f'已为未正常收尾的录像补生成弹幕字幕: {base_path}.srt / .ass')
+            except Exception as e:
+                logger.warning(f'补生成弹幕字幕失败 {base_path}: {e}')
+
+
+def wait_first_frame_then_align_danmaku(danmaku_key: str, progress_file: str, spawn_time: float) -> None:
+    """等 ffmpeg 真正写出第一帧后，把这一刻定为弹幕字幕的 0 秒。
+
+    进度文件是 ffmpeg 的 -progress 输出，每写出一批数据就追加一段统计：frame 大于 0 才说明
+    已有画面写入（连接、探测阶段 frame 一直是 0，斗鱼偶发的“连上但不下发数据”也停在这一步）。
+    ffmpeg 每 0.5 秒刷新一次进度，平均比第一帧晚 0.25 秒，这里扣回去。
+    """
+    grace_deadline = time.time() + 5  # 弹幕会话在另一个线程里创建，刚启动时可能还查不到
+    seen = False
+    while not exit_recording:
+        if danmaku.is_recording(danmaku_key):
+            seen = True
+        elif seen or time.time() > grace_deadline:
+            return  # 录制已结束或根本没开始，不必再等
+        try:
+            with open(progress_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+        except OSError:
+            content = ''
+        for line in content.splitlines():
+            if not line.startswith('frame='):
+                continue
+            try:
+                frames = int(line[6:].strip())
+            except ValueError:
+                continue
+            if frames > 0:
+                delay = time.time() - spawn_time
+                danmaku.set_video_start(danmaku_key, datetime.datetime.now() - datetime.timedelta(seconds=0.25))
+                logger.info(f'画面已开始写入（ffmpeg 启动后 {delay:.1f} 秒），弹幕时间轴以此为 0 秒')
+                return
+        time.sleep(0.1)
+
+
 def remember_danmaku_room(record_url: str, json_data) -> None:
     """记下房间真实 room_id 供弹幕抓取使用（stream.get_*_stream_url 会把 room_id 从 json_data 中移除）。"""
     if danmaku_enabled and isinstance(json_data, dict) and json_data.get('room_id'):
@@ -805,7 +881,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
                     'anchor_name': record_name.split(' ', maxsplit=1)[-1],
                     'cookie': dy_cookie if danmaku_platform == '抖音' else (bili_cookie if danmaku_platform == 'B站' else ''),
                     'formats': danmaku_formats.split(','),
-                    'sync_start': datetime.datetime.now(),
+                    'time_offset': danmaku_time_offset,
                     'subtitle_max_lines': danmaku_max_lines,
                     'subtitle_duration': danmaku_duration,
                     'subtitle_mode': danmaku_mode,
@@ -817,12 +893,35 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
                 daemon=True,
             ).start()
 
+    # ffmpeg 的进度文件：ffmpeg 每写出一批数据就往里追加一段统计，用来判断“画面真正开始落盘”的时刻，
+    # 弹幕字幕以它为 0 秒（见 wait_first_frame_then_align_danmaku）。文件在录制结束时删除。
+    progress_file = None
+    if danmaku_key:
+        progress_file = danmaku.clean_base_path(save_file_path) + '.ffmpeg-progress.log'
+        if '-progress' not in ffmpeg_command:
+            ffmpeg_command[1:1] = ['-progress', progress_file]
+
+    def _remove_progress_file() -> None:
+        if progress_file:
+            try:
+                os.remove(progress_file)
+            except OSError:
+                pass
+
     def _spawn_ffmpeg():
         return subprocess.Popen(
             ffmpeg_command, stdin=subprocess.PIPE, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
         )
 
     process = _spawn_ffmpeg()
+
+    if progress_file:
+        threading.Thread(
+            target=wait_first_frame_then_align_danmaku,
+            args=(danmaku_key, progress_file, time.time()),
+            name=f'danmaku_align_{record_name}',
+            daemon=True,
+        ).start()
 
     # 斗鱼 CDN 偶发"连接成功但不下发数据"（ffmpeg 一直停在探测阶段，录出 0 字节文件，重新连接即可恢复），
     # 所以斗鱼开录后 15 秒内没有产生任何数据就自动重连，最多重试 5 次
@@ -877,7 +976,8 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
 
     while process.poll() is None:
         if record_url in url_comments or exit_recording:
-            color_obj.print_colored(f"[{record_name}]录制时已被注释,本条线程将会退出", color_obj.YELLOW)
+            reason = '录制时已被注释' if record_url in url_comments else '已请求停止录制'
+            color_obj.print_colored(f"[{record_name}]{reason},本条线程将会退出", color_obj.YELLOW)
             clear_record_info(record_name, record_url)
             # process.terminate()
             if os.name == 'nt':
@@ -889,6 +989,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
             process.wait()
             if danmaku_key:
                 danmaku.stop_danmaku(danmaku_key)
+            _remove_progress_file()
             return True
         time.sleep(1)
 
@@ -900,7 +1001,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
     if danmaku_key:
         danmaku.stop_danmaku(danmaku_key)
         if 'ass' in [f.strip().lower() for f in danmaku_formats.split(',')]:
-            ass_path = danmaku.clean_base_path(save_file_path) + '.danmaku.ass'
+            ass_path = danmaku.clean_base_path(save_file_path) + '.ass'
 
     want_burn = bool(danmaku_burn and ass_path and '音频' not in save_type)
 
@@ -921,7 +1022,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
                     file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
                     prefix = os.path.basename(save_file_path).rsplit('_', maxsplit=1)[0]
                     for path in file_paths:
-                        if prefix in path:
+                        if prefix in path and not path.endswith(DANMAKU_SIDECAR_EXTS):
                             threading.Thread(target=converts_mp4, args=(path, delete_origin_file)).start()
             else:
                 threading.Thread(
@@ -965,6 +1066,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
     else:
         color_obj.print_colored(f"\n{record_name} {stop_time} 直播录制出错,返回码: {return_code}\n", color_obj.RED)
 
+    _remove_progress_file()
     recording.discard(record_name)
     return False
 
@@ -1552,8 +1654,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         anchor_name = clean_name(anchor_name)
                         record_name = f'序号{count_variable} {anchor_name}'
 
-                        if record_url in url_comments:
-                            print(f"[{anchor_name}]已被注释,本条线程将会退出")
+                        if record_url in url_comments or exit_recording:
+                            print(f"[{anchor_name}]{'已被注释' if record_url in url_comments else '已请求停止录制'},"
+                                  f"本条线程将会退出")
                             clear_record_info(record_name, record_url)
                             return
 
@@ -2047,7 +2150,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                     file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
                                                     prefix = os.path.basename(save_file_path).rsplit('_', maxsplit=1)[0]
                                                     for path in file_paths:
-                                                        if prefix in path:
+                                                        if prefix in path and not path.endswith(DANMAKU_SIDECAR_EXTS):
                                                             try:
                                                                 threading.Thread(
                                                                     target=converts_mp4,
@@ -2490,11 +2593,23 @@ while True:
         danmaku_font_size = max(12, int(read_config_value(config, '录制设置', '弹幕字号(像素)', "40")))
     except (TypeError, ValueError):
         danmaku_font_size = 40
+    try:
+        # 弹幕整体提前/延后几秒：正值延后、负值提前，用来微调弹幕与画面的同步
+        danmaku_time_offset = float(read_config_value(config, '录制设置', '弹幕时间偏移(秒)', "0"))
+    except (TypeError, ValueError):
+        danmaku_time_offset = 0.0
     danmaku_reburn = options.get(read_config_value(
         config, '录制设置', '启动时自动补烧遗漏的弹幕(是/否)', "是"), True)
     if danmaku_enabled and not danmaku_notice_shown:
         danmaku_notice_shown = True
         logger.info("弹幕录制已开启（支持抖音 / B站 / 斗鱼），若缺少依赖请执行: pip install websocket-client protobuf brotli")
+    if danmaku_enabled:
+        threading.Thread(
+            target=backfill_missing_danmaku_subtitles,
+            kwargs={'download_root': video_save_path or default_path},
+            name='danmaku_subtitle_backfill', daemon=True,
+        ).start()
+
     if danmaku_enabled and danmaku_burn and danmaku_reburn:
         # 补烧扫描放后台：中断过的场次（重启容器/断电）在下次启动时自动续上
         threading.Thread(
@@ -2638,7 +2753,7 @@ while True:
 
                 is_comment_line = line.startswith("#")
                 if is_comment_line:
-                    line = line.lstrip('#')
+                    line = line.lstrip('#').strip()
 
                 if re.search('[,，]', line):
                     split_line = re.split('[,，]', line)
@@ -2797,6 +2912,24 @@ while True:
                     start_with = None
                     new_word = replace_words[1]
                 update_file(url_config_file, old_str=replace_words[0], new_str=new_word, start_str=start_with)
+
+        if os.path.exists(stop_flag_file):
+            # StopRecording.vbs 用这个文件请求“优雅停止”：各录制线程先正常收尾（写完视频、生成弹幕字幕、
+            # 转换 mp4），程序再自行退出，而不是被直接结束进程
+            try:
+                os.remove(stop_flag_file)
+            except OSError:
+                pass
+            if not stop_requested:
+                stop_requested = True
+                exit_recording = True
+                color_obj.print_colored('收到停止请求：正在结束全部录制并收尾（生成弹幕字幕、转换视频），完成后自动退出…',
+                                        color_obj.YELLOW)
+
+        if stop_requested and not recording and not any(
+                t.is_alive() for name, t in list(create_var.items()) if name.startswith('thread_')):
+            logger.info('全部录制已结束，程序退出。')
+            sys.exit(0)
 
         text_no_repeat_url = list(set(url_tuples_list))
 

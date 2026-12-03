@@ -183,11 +183,11 @@ class LiveDanmakuRecorder(DanmakuRecorder):
                  sync_start: Optional[datetime] = None, subtitle_max_lines: int = 4,
                  subtitle_duration: float = 5.0, subtitle_mode: str = 'scroll',
                  playres: tuple = (1920, 1080), subtitle_types: tuple | list | None = None,
-                 gift_min_diamond: float = 0.0, subtitle_font_size: int = 40):
+                 gift_min_diamond: float = 0.0, subtitle_font_size: int = 40, time_offset: float = 0.0):
         # 父类在没有 cookie 时会向抖音申请 ttwid，这里不需要，传个占位值跳过
         super().__init__(room_id, save_file_path, anchor_name, cookie or '-', formats, proxy, sync_start,
                          subtitle_max_lines, subtitle_duration, subtitle_mode, playres,
-                         subtitle_types, gift_min_diamond, subtitle_font_size)
+                         subtitle_types, gift_min_diamond, subtitle_font_size, time_offset)
         self.platform_cookie = cookie or ''
         self._backoff = 1
 
@@ -229,23 +229,14 @@ class LiveDanmakuRecorder(DanmakuRecorder):
 
     def _make_record(self, msg_type: str, user: str, user_id, content: str,
                      ts: Optional[float] = None, extra: Optional[dict] = None) -> dict:
-        ts_ms = int(ts * 1000) if ts else int(time.time() * 1000)
-        try:
-            dt = datetime.fromtimestamp(ts_ms / 1000)
-        except (OSError, ValueError, OverflowError):
-            ts_ms = int(time.time() * 1000)
-            dt = datetime.fromtimestamp(ts_ms / 1000)
-        if self.sync_start is not None:
-            base = self.sync_start
-        else:
-            if self._base_time is None:
-                self._base_time = dt
-            base = self._base_time
+        # 与抖音一致：按本机收到时刻计时，基准是视频第一帧落盘的时刻（见 DanmakuRecorder.set_video_start）
+        ts_ms = int(time.time() * 1000)
+        dt = datetime.fromtimestamp(ts_ms / 1000)
         record = {
             'type': msg_type,
             'time': dt.strftime('%Y-%m-%d %H:%M:%S'),
             'ts': ts_ms,
-            'offset': round(max((dt - base).total_seconds(), 0.0), 3),
+            'offset': round((ts_ms - self._base_ts_ms()) / 1000, 3),
             'user': user or '',
             'user_id': str(user_id or ''),
             'content': content,
@@ -502,7 +493,8 @@ def start_live_danmaku(platform: str, room_id: str, save_file_path: str, anchor_
                        sync_start: Optional[datetime] = None, subtitle_max_lines: int = 4,
                        subtitle_duration: float = 5.0, subtitle_mode: str = 'scroll',
                        playres: tuple = (1920, 1080), subtitle_types: tuple | list | None = None,
-                       gift_min_diamond: float = 0.0, subtitle_font_size: int = 40) -> bool:
+                       gift_min_diamond: float = 0.0, subtitle_font_size: int = 40,
+                       time_offset: float = 0.0) -> bool:
     recorder_cls = next((cls for name, cls in PLATFORM_RECORDERS.items() if name in platform), None)
     if recorder_cls is None:
         return False
@@ -516,7 +508,7 @@ def start_live_danmaku(platform: str, room_id: str, save_file_path: str, anchor_
             return False
         recorder = recorder_cls(room_id, save_file_path, anchor_name, cookie, formats, proxy, sync_start,
                                 subtitle_max_lines, subtitle_duration, subtitle_mode, playres,
-                                subtitle_types, gift_min_diamond, subtitle_font_size)
+                                subtitle_types, gift_min_diamond, subtitle_font_size, time_offset)
         ok = recorder.start()
         if ok:
             _sessions[key] = recorder

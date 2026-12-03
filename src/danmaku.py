@@ -345,7 +345,7 @@ def _ass_text_width(text: str, font_size: int = SUBTITLE_FONT_SIZE) -> float:
 def render_ass(records: list[dict], ass_path: str, max_lines: int = 4, duration: float = 5.0,
                mode: str = 'scroll', playres: tuple[int, int] = (1920, 1080),
                font_size: int = SUBTITLE_FONT_SIZE, types: tuple | list | None = None,
-               gift_min_diamond: float = 0.0) -> tuple[int, int]:
+               gift_min_diamond: float = 0.0, time_offset: float = 0.0) -> tuple[int, int]:
     """把弹幕渲染成 ASS 字幕文件，返回 (写入条数, 丢弃条数)。
 
     mode='scroll'：弹幕从画面右侧滚动到左侧（用 move 标签），多条在不同轨道上同时飘；
@@ -414,6 +414,9 @@ def render_ass(records: list[dict], ass_path: str, max_lines: int = 4, duration:
                 filtered += 1
                 continue
         start = float(r.get('offset', 0) or 0)
+        if start < 0:
+            continue  # 早于视频第一帧的弹幕
+        start = max(start + time_offset, 0.0)
         style_name = SUBTITLE_STYLES.get(rtype, 'Danmaku')
         text = _escape_ass_text(subtitle_text(r))
         if not text.strip():
@@ -454,7 +457,8 @@ def render_ass_from_jsonl(jsonl_path: str, ass_path: str, max_lines: int = 4, du
                           mode: str = 'scroll', playres: tuple[int, int] = (1920, 1080),
                           types: tuple | list | None = None,
                           gift_min_diamond: float = 0.0,
-                          font_size: int = SUBTITLE_FONT_SIZE) -> tuple[int, int]:
+                          font_size: int = SUBTITLE_FONT_SIZE,
+                          time_offset: float = 0.0) -> tuple[int, int]:
     """按指定分辨率从 jsonl 重新渲染 ASS。
 
     录像分辨率不一定是 1080p（抖音竖屏直播很常见），对着不分大小写的画面直接套
@@ -472,11 +476,12 @@ def render_ass_from_jsonl(jsonl_path: str, ass_path: str, max_lines: int = 4, du
                     record = json.loads(line)
                 except Exception:
                     continue
-                if record.get('type') in allowed:
+                if record.get('type') in allowed and float(record.get('offset', 0) or 0) >= 0:
                     records.append(record)
     records.sort(key=lambda r: r.get('offset', 0))
     return render_ass(records, ass_path, max_lines, duration, mode, playres,
-                      font_size=font_size, types=allowed, gift_min_diamond=gift_min_diamond)
+                      font_size=font_size, types=allowed, gift_min_diamond=gift_min_diamond,
+                      time_offset=time_offset)
 
 
 def clean_base_path(save_file_path: str) -> str:
@@ -499,13 +504,15 @@ class DanmakuRecorder:
                  subtitle_max_lines: int = 4, subtitle_duration: float = 5.0,
                  subtitle_mode: str = 'scroll', playres: tuple[int, int] = (1920, 1080),
                  subtitle_types: tuple | list | None = None, gift_min_diamond: float = 0.0,
-                 subtitle_font_size: int = SUBTITLE_FONT_SIZE):
+                  subtitle_font_size: int = SUBTITLE_FONT_SIZE, time_offset: float = 0.0):
         self.room_id = str(room_id)
         self.anchor_name = anchor_name or self.room_id
         self.formats = [f.strip().lower() for f in formats if f.strip()] or ['json']
         self.cookie = cookie or get_default_cookie()
         self.proxy = proxy
         self.sync_start = sync_start
+        self._start_ts_ms = int(sync_start.timestamp() * 1000) if sync_start else None  # 视频第一帧落盘的时刻
+        self.time_offset = float(time_offset or 0)  # 弹幕整体延后(正)/提前(负)的秒数
         # 弹幕只占顶部若干行，避免密集时铺满画面
         self.subtitle_max_lines = max(1, int(subtitle_max_lines or 4))
         self.subtitle_duration = float(subtitle_duration or 5.0)
@@ -523,9 +530,11 @@ class DanmakuRecorder:
             self.subtitle_font_size = SUBTITLE_FONT_SIZE
         self.base_path = clean_base_path(save_file_path)
 
+        # 字幕与视频同名（xxx.srt / xxx.ass）：PotPlayer、VLC 等播放器打开视频时会自动加载同名字幕。
+        # 原始数据仍带 .danmaku 标记，免得和真正的字幕混淆
         self.jsonl_path = f'{self.base_path}.danmaku.jsonl'
-        self.srt_path = f'{self.base_path}.danmaku.srt'
-        self.ass_path = f'{self.base_path}.danmaku.ass'
+        self.srt_path = f'{self.base_path}.srt'
+        self.ass_path = f'{self.base_path}.ass'
 
         self._stop_event = threading.Event()
         self._ws_host = WS_HOSTS[0]
@@ -556,6 +565,40 @@ class DanmakuRecorder:
         logger.info(f'{self.anchor_name} 弹幕抓取已启动，保存至 {self.jsonl_path}')
         return True
 
+    def _base_ts_ms(self) -> int:
+        """时间轴基准（毫秒时间戳）：优先用视频第一帧落盘的时刻，没有则以收到的第一条弹幕为准。"""
+        if self._start_ts_ms is not None:
+            return self._start_ts_ms
+        if self._base_time is None:
+            self._base_time = datetime.now()
+        return int(self._base_time.timestamp() * 1000)
+
+    def set_video_start(self, video_start: Optional[datetime] = None) -> None:
+        """把弹幕字幕的 0 秒对齐到“视频第一帧落盘”的时刻，由 main.py 在 ffmpeg 真正开始写数据时调用。
+
+        ffmpeg 启动后要先连接、探测直播源，1~3 秒后才有画面；若以启动时刻作为 0 秒，弹幕会整体
+        提前这么久。对齐之前收到的弹幕 offset 为负，收尾时不会写进字幕。
+        """
+        video_start = video_start or datetime.now()
+        self.sync_start = video_start
+        self._start_ts_ms = int(video_start.timestamp() * 1000)
+        # 基准一确定就立刻重算已落盘记录：即使程序随后被强制结束，jsonl 里也是最终时间轴
+        self._rebuild_offsets()
+
+    def _rebuild_offsets(self) -> None:
+        """时间轴基准（视频第一帧落盘的时刻）是录制中途才确定的，基准一变就把已落盘记录的 offset 重算一遍。"""
+        with self._lock:  # 与 _append 互斥：先把缓冲写盘，再整体重写，避免漏掉或冲掉并发写入的记录
+            self._flush(force=True)
+            base = self._base_ts_ms()
+            records = self._read_records()
+            if not records or all(
+                    abs((r.get('ts', 0) - base) / 1000 - float(r.get('offset', 0) or 0)) < 0.002 for r in records):
+                return
+            with open(self.jsonl_path, 'w', encoding='utf-8') as f:
+                for r in records:
+                    r['offset'] = round((r.get('ts', 0) - base) / 1000, 3)
+                    f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
     def stop(self) -> None:
         self._stop_event.set()
         try:
@@ -572,6 +615,7 @@ class DanmakuRecorder:
             except Exception:
                 pass
             self._fh = None
+        self._rebuild_offsets()
         self._write_subtitles()
         logger.info(f'{self.anchor_name} 弹幕抓取已停止，共 {self.count} 条 -> {self.jsonl_path}')
 
@@ -861,29 +905,18 @@ class DanmakuRecorder:
         return v
 
     def _pack(self, msg_type: str, common, user, content: str, extra: Optional[dict] = None) -> dict:
-        ts_ms = self._to_timestamp_ms(common.createTime) if common else None
-        if ts_ms is None:
-            ts_ms = int(time.time() * 1000)
-        try:
-            dt = datetime.fromtimestamp(ts_ms / 1000)
-        except (OSError, ValueError, OverflowError):
-            ts_ms = int(time.time() * 1000)
-            dt = datetime.fromtimestamp(ts_ms / 1000)
-        # 基准时刻：正常录制时是视频开始时刻（main.py 传入 sync_start）。
-        # 单独自测时没有这个值，退化成「第一条消息的时间」，
-        # 否则所有 offset 都是 0，字幕会全部堆在 0 秒没法用。
-        if self.sync_start is not None:
-            base = self.sync_start
-        else:
-            if self._base_time is None:
-                self._base_time = dt
-            base = self._base_time
-        offset = (dt - base).total_seconds()
+        # 统一按本机收到弹幕的时刻计时：视频第一帧的时刻也是本机时钟，两者相减才不受
+        # 本机与平台服务器时间差的影响
+        ts_ms = int(time.time() * 1000)
+        dt = datetime.fromtimestamp(ts_ms / 1000)
+        # 基准时刻：视频第一帧落盘的时刻（main.py 调用 set_video_start）。
+        # 单独自测时没有这个值，退化成「第一条消息的时间」，否则字幕会全部堆在 0 秒。
+        offset = (ts_ms - self._base_ts_ms()) / 1000
         record = {
             'type': msg_type,
             'time': dt.strftime('%Y-%m-%d %H:%M:%S'),
             'ts': ts_ms,
-            'offset': round(max(offset, 0.0), 3),
+            'offset': round(offset, 3),  # 早于视频第一帧的为负数，收尾时不进字幕
             'user': user.nickName if user else '',
             'user_id': str(user.id) if user else '',
             'content': content,
@@ -897,6 +930,8 @@ class DanmakuRecorder:
     def _append(self, record: dict) -> None:
         with self._lock:
             self.count += 1
+            # 以写入时刻的基准计算 offset：基准（视频第一帧时刻）可能在录制中途才确定
+            record['offset'] = round((record.get('ts', 0) - self._base_ts_ms()) / 1000, 3)
             self._buffer.append(record)
             now = time.time()
             if len(self._buffer) >= 20 or now - self._last_flush >= 5:
@@ -933,12 +968,12 @@ class DanmakuRecorder:
                     continue
         return records
 
-    def _write_subtitles(self) -> None:
-        if 'srt' not in self.formats and 'ass' not in self.formats:
-            return
-        records = [r for r in self._read_records() if str(r.get('type') or '').lower() in self.subtitle_types]
+    def _subtitle_records(self, records: list[dict]) -> list[dict]:
+        """筛出要写进字幕的记录：只留字幕类弹幕，去掉早于视频第一帧的（没有位置可放），再按时间排序。"""
+        records = [r for r in records if str(r.get('type') or '').lower() in self.subtitle_types
+                   and float(r.get('offset', 0) or 0) >= 0]
         if not records:
-            return
+            return []
         records.sort(key=lambda r: r.get('offset', 0))
         kept = []
         for r in records:
@@ -950,8 +985,17 @@ class DanmakuRecorder:
                 if diamond < self.gift_min_diamond:
                     continue
             kept.append(r)
+        return kept
+
+    def _write_subtitles(self) -> None:
+        if 'srt' not in self.formats and 'ass' not in self.formats:
+            return
+        kept = self._subtitle_records(self._read_records())
         if not kept:
             return
+        self._write_subtitle_files(kept)
+
+    def _write_subtitle_files(self, kept: list[dict]) -> None:
         if 'srt' in self.formats:
             self._write_srt(kept)
         if 'ass' in self.formats:
@@ -961,7 +1005,7 @@ class DanmakuRecorder:
         lines = []
         display_duration = self.subtitle_duration
         for index, r in enumerate(records, start=1):
-            start = r.get('offset', 0)
+            start = max(float(r.get('offset', 0) or 0) + self.time_offset, 0.0)
             end = start + display_duration
             text = subtitle_text(r)
             lines.append(str(index))
@@ -979,6 +1023,7 @@ class DanmakuRecorder:
             self.subtitle_mode, self.playres,
             font_size=self.subtitle_font_size,
             types=self.subtitle_types, gift_min_diamond=self.gift_min_diamond,
+            time_offset=self.time_offset,
         )
         logger.debug(
             f'弹幕 ASS 字幕已生成: {self.ass_path}'
@@ -1003,14 +1048,14 @@ def start_danmaku(room_id: str, save_file_path: str, anchor_name: str = '',
                   subtitle_mode: str = 'scroll', playres: tuple[int, int] = (1920, 1080),
                   subtitle_types: tuple | list | None = None,
                   gift_min_diamond: float = 0.0,
-                  subtitle_font_size: int = SUBTITLE_FONT_SIZE) -> bool:
+                  subtitle_font_size: int = SUBTITLE_FONT_SIZE, time_offset: float = 0.0) -> bool:
     key = os.path.abspath(clean_base_path(save_file_path))
     with _sessions_lock:
         if key in _sessions:
             return False
         recorder = DanmakuRecorder(room_id, save_file_path, anchor_name, cookie, formats, proxy, sync_start,
                                    subtitle_max_lines, subtitle_duration, subtitle_mode, playres,
-                                   subtitle_types, gift_min_diamond, subtitle_font_size)
+                                   subtitle_types, gift_min_diamond, subtitle_font_size, time_offset)
         ok = recorder.start()
         if ok:
             _sessions[key] = recorder
@@ -1034,6 +1079,52 @@ def start_danmaku_for(platform: str, room_id: str, save_file_path: str, **kwargs
         return start_danmaku(room_id, save_file_path, **kwargs)
     from . import danmaku_ext
     return danmaku_ext.start_live_danmaku(platform, room_id, save_file_path, **kwargs)
+
+
+def is_recording(save_file_path: str) -> bool:
+    """该场的弹幕抓取是否仍在进行（抖音、B站、斗鱼三类的会话都查）。"""
+    from . import danmaku_ext
+    key = os.path.abspath(clean_base_path(save_file_path))
+    with _sessions_lock:
+        if key in _sessions:
+            return True
+    with danmaku_ext._sessions_lock:
+        return key in danmaku_ext._sessions
+
+
+def set_video_start(save_file_path: str, video_start: Optional[datetime] = None) -> bool:
+    """把该场弹幕的 0 秒对齐到视频第一帧落盘的时刻；录制已经结束（会话不存在）时返回 False。"""
+    from . import danmaku_ext
+    key = os.path.abspath(clean_base_path(save_file_path))
+    with _sessions_lock:
+        recorder = _sessions.get(key)
+    if recorder is None:
+        with danmaku_ext._sessions_lock:
+            recorder = danmaku_ext._sessions.get(key)
+    if recorder is None:
+        return False
+    recorder.set_video_start(video_start)
+    return True
+
+
+def generate_missing_subtitles(jsonl_path: str, **options) -> bool:
+    """为「只有 .danmaku.jsonl、还没生成字幕」的录像按 jsonl 里的 offset 补生成 srt / ass。
+
+    字幕本来在录制结束时生成；程序被强制结束（关闭窗口、任务管理器、断电）时会漏掉这一步，
+    由 main.py 在下次启动时调用这里补上。已有 .srt 或 .ass 的不重复处理；返回是否生成了文件。
+    """
+    if jsonl_path.endswith('.danmaku.jsonl'):
+        base_path = jsonl_path[:-len('.danmaku.jsonl')]
+    else:
+        base_path = clean_base_path(jsonl_path)
+    recorder = DanmakuRecorder(room_id='0', save_file_path=base_path + '.ts', cookie='-', **options)
+    if os.path.exists(recorder.srt_path) or os.path.exists(recorder.ass_path):
+        return False
+    kept = recorder._subtitle_records(recorder._read_records())
+    if not kept:
+        return False
+    recorder._write_subtitle_files(kept)
+    return True
 
 
 def stop_danmaku(save_file_path: str) -> None:
