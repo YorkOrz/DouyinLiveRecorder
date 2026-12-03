@@ -972,6 +972,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
     while True:
         try:
             record_finished = False
+            record_attempted = False
             run_once = False
             start_pushed = False
             new_record_url = ''
@@ -1764,6 +1765,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             start_record_time = datetime.datetime.now()
                                             recording_time_list[record_name] = [start_record_time, record_quality_zh]
 
+                                            record_attempted = True
                                             download_success = direct_download_stream(
                                                 flv_url, save_file_path, record_name, record_url, platform
                                             )
@@ -1778,6 +1780,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             logger.debug("未找到FLV直播流，跳过录制")
                                     except Exception as e:
                                         clear_record_info(record_name, record_url)
+                                        record_attempted = True
                                         color_obj.print_colored(
                                             f"\n{anchor_name} {time.strftime('%Y-%m-%d %H:%M:%S')} 直播录制出错,请检查网络\n",
                                             color_obj.RED)
@@ -2065,6 +2068,12 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                 else:
                     x = num
+
+                # 斗鱼取流地址的鉴权有效期约 300 秒，到期后服务端会主动断开连接（表现为录制 5~6 分钟后停止），
+                # 因此斗鱼一轮录制结束后尽快重新取流续录，避免空等整个循环间隔
+                if platform == '斗鱼直播' and record_attempted:
+                    x = min(x, 3)
+                    record_attempted = False
 
                 # 这里是正常循环
                 while x:
