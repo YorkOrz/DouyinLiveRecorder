@@ -733,7 +733,7 @@ async def get_bilibili_room_info_h5(url: str, proxy_addr: OptionalStr = None, co
 
 
 @trace_error_decorator
-async def get_bilibili_room_info(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
+async def _get_bilibili_room_info(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
@@ -756,10 +756,22 @@ async def get_bilibili_room_info(url: str, proxy_addr: OptionalStr = None, cooki
         anchor_name = anchor_info['data']['info']['uname']
 
         title = await get_bilibili_room_info_h5(url, proxy_addr, cookies)
-        return {"anchor_name": anchor_name, "live_status": live_status, "room_url": url, "title": title}
+        return {"anchor_name": anchor_name, "live_status": live_status, "room_url": url, "title": title,
+               "room_id": str(room_info['data']['room_id'])}
     except Exception as e:
         print(e)
         return {"anchor_name": '', "live_status": False, "room_url": url}
+
+
+@trace_error_decorator
+async def get_bilibili_room_info(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
+    result = await _get_bilibili_room_info(url, proxy_addr, cookies)
+    if cookies and not result.get('anchor_name'):
+        # 登录态 Cookie 可能触发 B站风控（接口报错、返回空数据），去掉 Cookie 再试一次，否则会把正在直播的房间判成未开播
+        retry = await _get_bilibili_room_info(url, proxy_addr, None)
+        if retry.get('anchor_name') or retry.get('live_status'):
+            return retry
+    return result
 
 
 @trace_error_decorator

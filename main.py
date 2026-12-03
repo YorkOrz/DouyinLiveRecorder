@@ -67,6 +67,7 @@ global_proxy = False
 recording_time_list = {}
 # 抖音直播间 web_rid -> 真实 room_id，弹幕 WebSocket 需要真实 room_id
 danmaku_room_ids = {}
+danmaku_notice_shown = False
 # 弹幕开关先给默认值：真正的配置在下面的主循环里才读取，
 # 这里不初始化的话，循环尚未执行到配置段时 check_subprocess 会引用到未定义变量
 danmaku_enabled = False
@@ -2319,8 +2320,9 @@ while True:
         danmaku_font_size = 40
     danmaku_reburn = options.get(read_config_value(
         config, '录制设置', '启动时自动补烧遗漏的弹幕(是/否)', "是"), True)
-    if danmaku_enabled:
-        logger.info("弹幕录制已开启，当前仅支持抖音直播，若缺少依赖请执行: pip install websocket-client protobuf")
+    if danmaku_enabled and not danmaku_notice_shown:
+        danmaku_notice_shown = True
+        logger.info("弹幕录制已开启（支持抖音 / B站 / 斗鱼），若缺少依赖请执行: pip install websocket-client protobuf brotli")
     if danmaku_enabled and danmaku_burn and danmaku_reburn:
         # 补烧扫描放后台：中断过的场次（重启容器/断电）在下次启动时自动续上
         threading.Thread(
