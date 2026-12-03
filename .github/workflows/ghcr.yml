@@ -27,6 +27,8 @@ env:
 
 jobs:
   build_and_push:
+    # 只在原仓库运行，fork 推送时不构建镜像
+    if: github.repository == 'zltelaii/DouyinLiveRecorder'
     runs-on: ubuntu-latest
     permissions:
       contents: read
