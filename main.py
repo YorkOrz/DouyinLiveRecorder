@@ -76,8 +76,10 @@ danmaku_max_lines = 4
 danmaku_duration = 5.0
 danmaku_font_size = 40
 script_path = os.path.split(os.path.realpath(sys.argv[0]))[0]
-config_file = f'{script_path}/config/config.ini'
-url_config_file = f'{script_path}/config/URL_config.ini'
+# 允许用环境变量 DLR_CONFIG_DIR 指定配置目录（不设置则用程序目录下的 config），方便多个版本共用同一份配置
+config_dir = os.environ.get('DLR_CONFIG_DIR') or f'{script_path}/config'
+config_file = f'{config_dir}/config.ini'
+url_config_file = f'{config_dir}/URL_config.ini'
 backup_dir = f'{script_path}/backup_config'
 text_encoding = 'utf-8-sig'
 rstr = r"[\/\\\:\*\？?\"\<\>\|&#.。,， ~！· ]"
