@@ -299,6 +299,31 @@ async def get_huya_stream_url(json_data: dict, video_quality: str) -> dict:
     return result
 
 
+def douyu_stream_is_bursty(real_url: str, seconds: int = 8) -> bool:
+    """录制前试录几秒：视频画面占比低于 80% 说明该流是成批断续推送的（录出来一卡一卡）。"""
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    tmp_dir = tempfile.mkdtemp(prefix='dlr_probe_')
+    tmp_file = os.path.join(tmp_dir, 'probe.ts')
+    try:
+        subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', real_url,
+                        '-t', str(seconds), '-c', 'copy', tmp_file], capture_output=True, timeout=seconds + 25)
+        out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts_time',
+                              '-of', 'csv=p=0', tmp_file], capture_output=True, text=True, timeout=30).stdout
+        pts = sorted(float(x.strip(',')) for x in out.split() if x and x[0].isdigit())
+        if len(pts) < 10:
+            return False
+        duration = pts[-1] - pts[0]
+        gaps = sum(b - a for a, b in zip(pts, pts[1:]) if b - a > 0.15)
+        return duration > 0 and gaps / duration > 0.2
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 @trace_error_decorator
 async def get_douyu_stream_url(json_data: dict, video_quality: str, cookies: str, proxy_addr: str,
                               douyu_quality: str = None) -> dict:
@@ -316,8 +341,7 @@ async def get_douyu_stream_url(json_data: dict, video_quality: str, cookies: str
 
     rid = str(json_data["room_id"])
     json_data.pop("room_id")
-    # 斗鱼单独设置清晰度：登录状态下"蓝光"会下发 4K 流，而部分直播间的 4K H.264 流是成批断续推送的（录出来一卡一卡），
-    # 所以默认用"超清"；所选清晰度不可用时自动退回蓝光。
+    # 斗鱼单独设置清晰度（默认蓝光=最高画质，登录后可能是 4K）；所选清晰度不可用时自动退回蓝光。
     rate = video_quality_options.get(douyu_quality or video_quality, video_quality_options.get(video_quality, '0'))
     try:
         flv_data = await get_douyu_stream_data(rid, rate, cookies=cookies, proxy_addr=proxy_addr)
@@ -328,6 +352,13 @@ async def get_douyu_stream_url(json_data: dict, video_quality: str, cookies: str
     flv_data = flv_data.get('data') if isinstance(flv_data, dict) else None
     rtmp_url = (flv_data or {}).get('rtmp_url')
     rtmp_live = (flv_data or {}).get('rtmp_live')
+    # 蓝光流若是成批断续推送的（部分直播间 4K 流如此），录出来会一卡一卡，此时退回 1080p
+    if rtmp_live and rate == '0' and douyu_stream_is_bursty(f'{rtmp_url}/{rtmp_live}'):
+        print('斗鱼蓝光流断续（画面不连续），本次改用 1080p 流录制')
+        fallback = await get_douyu_stream_data(rid, '4', cookies=cookies, proxy_addr=proxy_addr)
+        fallback = fallback.get('data') if isinstance(fallback, dict) else None
+        if fallback and fallback.get('rtmp_live'):
+            rtmp_url, rtmp_live = fallback['rtmp_url'], fallback['rtmp_live']
     if rtmp_live:
         flv_url = f'{rtmp_url}/{rtmp_live}'
         json_data |= {'quality': video_quality, 'flv_url': flv_url, 'record_url': flv_url}
