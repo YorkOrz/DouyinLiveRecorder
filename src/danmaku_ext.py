@@ -364,12 +364,14 @@ class BilibiliDanmakuRecorder(LiveDanmakuRecorder):
                                                f"送出 {data.get('giftName', '礼物')} x{num}", data.get('timestamp'),
                                                {'gift_name': data.get('giftName', ''), 'gift_count': num, 'diamond': gold}))
             elif cmd in ('INTERACT_WORD', 'INTERACT_WORD_V2'):
+                # V2 把用户名/uid 放在 uinfo.base 下，V1 直接放在 data 下
+                base = (data.get('uinfo') or {}).get('base') or {}
+                uname = data.get('uname') or base.get('name', '')
+                uid = data.get('uid') or base.get('mid', '')
                 if data.get('msg_type') == 2:
-                    self._append(self._make_record('social', data.get('uname', ''), data.get('uid', ''), '关注了主播',
-                                                   data.get('timestamp')))
+                    self._append(self._make_record('social', uname, uid, '关注了主播', data.get('timestamp')))
                 else:
-                    self._append(self._make_record('member', data.get('uname', ''), data.get('uid', ''), '进入直播间',
-                                                   data.get('timestamp')))
+                    self._append(self._make_record('member', uname, uid, '进入直播间', data.get('timestamp')))
             elif cmd == 'LIKE_INFO_V3_CLICK':
                 self._append(self._make_record('like', data.get('uname', ''), data.get('uid', ''), '点赞 x1',
                                                data.get('start_time')))
