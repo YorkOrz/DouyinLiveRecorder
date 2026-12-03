@@ -817,9 +817,54 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
                 daemon=True,
             ).start()
 
-    process = subprocess.Popen(
-        ffmpeg_command, stdin=subprocess.PIPE, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
-    )
+    def _spawn_ffmpeg():
+        return subprocess.Popen(
+            ffmpeg_command, stdin=subprocess.PIPE, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
+        )
+
+    process = _spawn_ffmpeg()
+
+    # 斗鱼 CDN 偶发"连接成功但不下发数据"（ffmpeg 一直停在探测阶段，录出 0 字节文件，重新连接即可恢复），
+    # 所以斗鱼开录后 15 秒内没有产生任何数据就自动重连，最多重试 5 次
+    if 'douyu.com' in record_url:
+        out_file = save_file_path.replace('%03d', '000') if '%03d' in save_file_path else save_file_path
+        for _attempt in range(5):
+            _waited, _got_data = 0, False
+            while process.poll() is None and _waited < 15:
+                time.sleep(1)
+                _waited += 1
+                if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+                    _got_data = True
+                    break
+            if process.poll() is not None or _got_data:
+                break
+            color_obj.print_colored(
+                f"[{record_name}] 连接后 15 秒未收到直播数据，正在重新连接（第{_attempt + 1}次）...", color_obj.YELLOW
+            )
+            logger.warning(f'{record_name} 连接后 15 秒未收到直播数据，重新连接')
+            if os.name == 'nt' and process.stdin:
+                try:
+                    process.stdin.write(b'q')
+                    process.stdin.close()
+                except Exception:
+                    pass
+            else:
+                process.terminate()
+            try:
+                process.wait(5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            if os.path.exists(out_file) and os.path.getsize(out_file) == 0:
+                os.remove(out_file)
+            # 斗鱼流地址里的鉴权令牌只能用一次，重连前必须换一个新地址
+            try:
+                fresh_url = stream.refresh_douyu_stream_url(record_url, proxy_address, douyu_cookie, douyu_video_quality)
+                if fresh_url and '-i' in ffmpeg_command:
+                    ffmpeg_command[ffmpeg_command.index('-i') + 1] = fresh_url
+            except Exception as e:
+                logger.warning(f'{record_name} 重新获取斗鱼流地址失败: {e}')
+            time.sleep(1)
+            process = _spawn_ffmpeg()
 
     subs_file_path = save_file_path.rsplit('.', maxsplit=1)[0]
     subs_thread_name = f'subs_{Path(subs_file_path).name}'
@@ -1632,8 +1677,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     "-thread_queue_size", "1024",
                                     "-analyzeduration", analyzeduration,
                                     "-probesize", probesize,
-                                    "-fflags", "+discardcorrupt",
-                                    "-re", "-i", real_url,
+                                    # 不使用 -re / +discardcorrupt：斗鱼 CDN 的流在 -re 下会几乎读不到数据（录出空文件），
+                                    # +discardcorrupt 会把斗鱼流整段当作损坏包丢弃
+                                    "-i", real_url,
                                     "-bufsize", bufsize,
                                     "-sn", "-dn",
                                     "-reconnect_delay_max", "60",

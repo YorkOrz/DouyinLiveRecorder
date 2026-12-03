@@ -308,16 +308,23 @@ def douyu_stream_is_bursty(real_url: str, seconds: int = 8) -> bool:
     tmp_dir = tempfile.mkdtemp(prefix='dlr_probe_')
     tmp_file = os.path.join(tmp_dir, 'probe.ts')
     try:
-        subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', real_url,
-                        '-t', str(seconds), '-c', 'copy', tmp_file], capture_output=True, timeout=seconds + 25)
+        proc = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', real_url,
+                               '-t', str(seconds), '-c', 'copy', tmp_file], capture_output=True, timeout=seconds + 25)
+        # 斗鱼部分直播间的蓝光流是坏的：FLV 包损坏（Track size mismatch / Packet corrupt），录出来几乎是空文件
+        bad = sum(proc.stderr.count(k) for k in (b'Track size mismatch', b'Packet corrupt')) if proc.stderr else 0
+        if bad >= 3:
+            return True
         out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts_time',
                               '-of', 'csv=p=0', tmp_file], capture_output=True, text=True, timeout=30).stdout
         pts = sorted(float(x.strip(',')) for x in out.split() if x and x[0].isdigit())
         if len(pts) < 10:
-            return False
+            return True
         duration = pts[-1] - pts[0]
         gaps = sum(b - a for a, b in zip(pts, pts[1:]) if b - a > 0.15)
-        return duration > 0 and gaps / duration > 0.2
+        # 画面占比低于 80%，或平均帧数低于 5 帧/秒，都视为断续
+        return duration > 0 and (gaps / duration > 0.2 or len(pts) / duration < 5)
+    except subprocess.TimeoutExpired:
+        return True  # 试录时间内几乎没有收到数据
     except Exception:
         return False
     finally:
@@ -353,16 +360,36 @@ async def get_douyu_stream_url(json_data: dict, video_quality: str, cookies: str
     rtmp_url = (flv_data or {}).get('rtmp_url')
     rtmp_live = (flv_data or {}).get('rtmp_live')
     # 蓝光流若是成批断续推送的（部分直播间 4K 流如此），录出来会一卡一卡，此时退回 1080p
-    if rtmp_live and rate == '0' and douyu_stream_is_bursty(f'{rtmp_url}/{rtmp_live}'):
-        print('斗鱼蓝光流断续（画面不连续），本次改用 1080p 流录制')
-        fallback = await get_douyu_stream_data(rid, '4', cookies=cookies, proxy_addr=proxy_addr)
-        fallback = fallback.get('data') if isinstance(fallback, dict) else None
-        if fallback and fallback.get('rtmp_live'):
-            rtmp_url, rtmp_live = fallback['rtmp_url'], fallback['rtmp_live']
+    if rtmp_live and rate == '0':
+        if douyu_stream_is_bursty(f'{rtmp_url}/{rtmp_live}'):
+            print('斗鱼蓝光流断续（画面不连续），本次改用 1080p 流录制')
+            rate = '4'
+        # 试录会消耗掉流地址里一次性的鉴权令牌，正式录制前必须重新获取一个新地址
+        flv_data = await get_douyu_stream_data(rid, rate, cookies=cookies, proxy_addr=proxy_addr)
+        flv_data = flv_data.get('data') if isinstance(flv_data, dict) else None
+        rtmp_url = (flv_data or {}).get('rtmp_url')
+        rtmp_live = (flv_data or {}).get('rtmp_live')
     if rtmp_live:
         flv_url = f'{rtmp_url}/{rtmp_live}'
         json_data |= {'quality': video_quality, 'flv_url': flv_url, 'record_url': flv_url}
     return json_data
+
+
+def refresh_douyu_stream_url(record_url: str, proxy_addr: str | None = None, cookies: str | None = None,
+                             douyu_quality: str | None = None) -> str | None:
+    # 斗鱼流地址里的鉴权令牌只能用一次，重新连接 ffmpeg 前必须重新获取一个新地址
+    import asyncio
+    from .spider import get_douyu_info_data
+
+    async def _get():
+        info = await get_douyu_info_data(record_url, proxy_addr, cookies)
+        if not info.get('is_live'):
+            return None
+        data = await get_douyu_stream_url(dict(info), video_quality='OD', cookies=cookies,
+                                          proxy_addr=proxy_addr, douyu_quality=douyu_quality)
+        return data.get('flv_url') if isinstance(data, dict) else None
+
+    return asyncio.run(_get())
 
 
 @trace_error_decorator
