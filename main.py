@@ -2233,12 +2233,130 @@ t3.start()
 utils.remove_duplicate_lines(url_config_file)
 
 
+_warned_config_problems: set = set()
+_config_section_re = re.compile(r'^\[(?P<header>.+)\]$')
+_config_option_re = re.compile(r'(?P<option>.*?)\s*(?P<vi>[=:])\s*(?P<value>.*)$')
+
+
+def clean_config_text(text: str) -> tuple[str, list[str]]:
+    """整理配置文本，只处理会让程序无法启动的内容，并返回需要提示用户的问题列表。
+
+    1. 同一区段内重复的键：RawConfigParser 默认直接抛 DuplicateOptionError 导致程序无法启动，
+       这里保留最后一处（相当于用户在区段末尾补写的新值），其余连同续行一并去掉；
+    2. 第一个区段标题之前的游离文字、以及区段内缺少 = 或 : 的行：会触发解析错误，这里忽略。
+    注释、空行和其余内容原样保留。只处理内存中的文本，不会回写文件。
+    """
+    problems: list[tuple[int, str]] = []
+    dropped: set[int] = set()
+    lines = text.splitlines(keepends=True)
+    section_lines: dict[str, int] = {}
+    option_lines: dict[tuple[str, str], list[int]] = {}
+    value_lines: dict[int, list[int]] = {}
+    current_section: str | None = None
+    owner: int | None = None  # 缩进续行所属的键所在行
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        line_no = index + 1
+        header = _config_section_re.match(line)
+        if header:
+            name = header.group('header').strip()
+            if name.lower() in section_lines:
+                problems.append((line_no, f"配置文件第 {section_lines[name.lower()]} 行和第 {line_no} 行的区段 [{name}] 重复，已合并读取"))
+            else:
+                section_lines[name.lower()] = line_no
+            current_section = name.lower()
+            owner = None
+            continue
+        if not line or line[0] in '#;':
+            continue
+        if raw[:1] in (' ', '\t'):
+            if owner is None:
+                problems.append((line_no, f"配置文件第 {line_no} 行是不属于任何配置项的缩进行，已忽略：{line[:40]}"))
+                dropped.add(index)
+            else:
+                value_lines.setdefault(owner, []).append(index)
+            continue
+        owner = None
+        if current_section is None:
+            problems.append((line_no, f"配置文件第 {line_no} 行不在任何区段内，已忽略：{line[:40]}"))
+            dropped.add(index)
+            continue
+        option = _config_option_re.match(line)
+        if not option:
+            problems.append((line_no, f"配置文件第 {line_no} 行缺少 = 或 :，已忽略：{line[:40]}"))
+            dropped.add(index)
+            continue
+        key = option.group('option').strip()
+        option_lines.setdefault((current_section, key.lower()), []).append(index)
+        owner = index
+    for (section, key), indexes in option_lines.items():
+        if len(indexes) > 1:
+            first_no, last_no = indexes[0] + 1, indexes[-1] + 1
+            problems.append((last_no, f"配置文件第 {first_no} 行和第 {last_no} 行的键 [{section}] {key} 重复，以第 {last_no} 行为准"))
+            for early in indexes[:-1]:
+                dropped.add(early)
+                dropped.update(value_lines.get(early, ()))
+    return (''.join(raw for index, raw in enumerate(lines) if index not in dropped),
+            [message for _line_no, message in sorted(problems)])
+
+
+def add_missing_config_key(section: str, option: str, value: str) -> None:
+    """把缺失的配置键补写进 config.ini 对应区段的末尾，区段不存在时在文件末尾新建。
+
+    不用 ConfigParser.write() 重写整个文件（注释和空行会全部丢失），而是按行插入，
+    文件原有的注释、空行、BOM、换行风格和编码保持不变。
+    """
+    try:
+        raw = Path(config_file).read_bytes() if os.path.isfile(config_file) else b''
+        if raw.startswith(b'\xef\xbb\xbf'):
+            encoding = 'utf-8-sig'
+        else:
+            for encoding in ('utf-8', 'gbk', 'gb18030'):
+                try:
+                    raw.decode(encoding)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                return  # 编码无法确定时不改文件，本次运行只用默认值
+        newline = '\r\n' if b'\r\n' in raw else '\n'
+        lines = raw.decode(encoding).splitlines(keepends=True)
+        end_of_section = None
+        for index, line in enumerate(lines):
+            header = _config_section_re.match(line.strip())
+            if header:
+                if end_of_section is not None:
+                    break
+                if header.group('header').strip().lower() == section.lower():
+                    end_of_section = index + 1
+            elif end_of_section is not None and line.strip():
+                end_of_section = index + 1
+        new_line = f'{option} = {value}{newline}'
+        if end_of_section is None:
+            if lines and not lines[-1].endswith(('\n', '\r')):
+                lines[-1] += newline
+            if lines and lines[-1].strip():
+                lines.append(newline)
+            lines.append(f'[{section}]{newline}')
+        lines.insert(len(lines) if end_of_section is None else end_of_section, new_line)
+        Path(config_file).write_bytes(''.join(lines).encode(encoding))
+    except OSError as e:
+        logger.warning(f"配置项 [{section}] {option} 补写失败，本次运行先用默认值：{e}")
+
+
 def read_config_value(config_parser: configparser.RawConfigParser, section: str, option: str, default_value: Any) \
         -> Any:
     try:
 
         # 用户可能用记事本把配置存成 GBK，这里按 utf-8-sig/utf-8/gbk 依次尝试
-        config_parser.read_string(utils.read_text_auto(config_file))
+        raw_text = utils.read_text_auto(config_file) if os.path.isfile(config_file) else ''
+        clean_text, problems = clean_config_text(raw_text)
+        for problem in problems:
+            # 每个配置项都会重新读一遍文件，同一个问题只提示一次
+            if problem not in _warned_config_problems:
+                _warned_config_problems.add(problem)
+                logger.warning(problem)
+        config_parser.read_string(clean_text)
         if '录制设置' not in config_parser.sections():
             config_parser.add_section('录制设置')
         if '推送配置' not in config_parser.sections():
@@ -2251,14 +2369,22 @@ def read_config_value(config_parser: configparser.RawConfigParser, section: str,
             config_parser.add_section('账号密码')
         return config_parser.get(section, option)
     except (configparser.NoSectionError, configparser.NoOptionError):
+        for other_section in config_parser.sections():
+            if other_section != section and config_parser.has_option(other_section, option):
+                logger.warning(f"配置项 {option} 写在了 [{other_section}] 段，放在 [{section}] 段才会生效；已按默认值补到 [{section}] 段")
+                break
+        add_missing_config_key(section, option, str(default_value))
+        if not config_parser.has_section(section):
+            config_parser.add_section(section)
         config_parser.set(section, option, str(default_value))
-        with open(config_file, 'w', encoding=text_encoding) as f:
-            config_parser.write(f)
+        return default_value
+    except configparser.Error as e:
+        logger.warning(f"配置文件解析失败，[{section}] {option} 先用默认值：{e}")
         return default_value
 
 
 options = {"是": True, "否": False}
-config = configparser.RawConfigParser()
+config = configparser.RawConfigParser(strict=False)
 language = read_config_value(config, '录制设置', 'language(zh_cn/en)', "zh_cn")
 skip_proxy_check = options.get(read_config_value(config, '录制设置', '是否跳过代理检测(是/否)', "否"), False)
 if language and 'en' not in language.lower():
