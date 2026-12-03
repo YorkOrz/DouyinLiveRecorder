@@ -2072,7 +2072,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                 # 斗鱼取流地址的鉴权有效期约 300 秒，到期后服务端会主动断开连接（表现为录制 5~6 分钟后停止），
                 # 因此斗鱼一轮录制结束后尽快重新取流续录，避免空等整个循环间隔
                 if platform == '斗鱼直播' and record_attempted:
-                    x = min(x, 3)
+                    # 只有确实录到了内容（≥60 秒）才立即续录；刚开录就失败的情况沿用上面的等待时间，避免频繁请求
+                    if time.time() - count_time >= 60:
+                        x = min(x, 2)
                     record_attempted = False
 
                 # 这里是正常循环
