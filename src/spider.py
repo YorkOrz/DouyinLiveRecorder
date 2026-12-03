@@ -527,7 +527,7 @@ DOUYU_WEB_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 DOUYU_WEB_DID = '10000000000000000000000000003306'
 
 
-async def get_token_js(rid: str, did: str, proxy_addr: OptionalStr = None) -> dict:
+async def get_token_js(rid: str, did: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
     """
     获取斗鱼网页端播放接口所需的签名参数。
     2025 年改版后直播间页面不再包含 ub98484234 签名脚本（旧正则匹配失败会抛出
@@ -543,6 +543,9 @@ async def get_token_js(rid: str, did: str, proxy_addr: OptionalStr = None) -> di
         'User-Agent': DOUYU_WEB_UA,
         'Referer': f'https://www.douyu.com/{rid}',
     }
+    # 取签名与请求播放地址必须带同一套 Cookie，否则登录态下接口返回 鉴权失败
+    if cookies:
+        headers['Cookie'] = cookies
     json_str = await async_req(url=url, proxy_addr=proxy_addr, headers=headers)
     try:
         json_data = json.loads(json_str)
@@ -600,8 +603,13 @@ async def get_douyu_info_data(url: str, proxy_addr: OptionalStr = None, cookies:
 @trace_error_decorator
 async def get_douyu_stream_data(rid: str, rate: str = '-1', proxy_addr: OptionalStr = None,
                           cookies: OptionalStr = None) -> dict:
+    # 配置里有斗鱼 Cookie 时，沿用 Cookie 中的设备号 acf_did（与浏览器登录态保持一致）
     did = DOUYU_WEB_DID
-    params = await get_token_js(rid, did, proxy_addr=proxy_addr)
+    if cookies:
+        m = re.search(r'(?:^|;\s*)acf_did=([^;\s]+)', cookies)
+        if m:
+            did = m.group(1)
+    params = await get_token_js(rid, did, proxy_addr=proxy_addr, cookies=cookies)
     headers = {
         'User-Agent': DOUYU_WEB_UA,
         'Referer': f'https://www.douyu.com/{rid}',
