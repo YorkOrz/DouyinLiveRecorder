@@ -141,6 +141,22 @@ async def get_douyin_web_stream_data(url: str, proxy_addr: OptionalStr = None, c
     return room_data
 
 
+DOUYU_SESSION_COOKIE_NAMES = frozenset([
+    'sessionid', 'sessionid_ss', 'sid_tt', 'sid_guard', 'sid_ucp_v1', 'ssid_ucp_v1', 'uid_tt', 'uid_tt_ss',
+    'odin_tt', 'x_tt_token', 'd_ticket', 'n_mh', 'passport_csrf_token', 'passport_csrf_token_default',
+    'csrf_session_id', 'LOGIN_STATUS', 'store-region', 'store-region-src',
+])
+
+
+def strip_douyin_session_cookies(cookies: OptionalStr) -> str:
+    """去掉抖音登录态 Cookie，只保留 ttwid / msToken 等匿名 Cookie。
+    抖音 App 接口 (webcast.amemv.com) 对浏览器里复制的登录态 Cookie 会返回 status_code=101 "invalid session"，
+    上游代码会把这种情况误报成 "VR live is not supported"。"""
+    if not cookies:
+        return ''
+    kept = [c.strip() for c in cookies.split(';') if c.strip() and c.strip().split('=', 1)[0].strip() not in DOUYU_SESSION_COOKIE_NAMES]
+    return '; '.join(kept)
+
 @trace_error_decorator
 async def get_douyin_app_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
     headers = {
@@ -168,6 +184,15 @@ async def get_douyin_app_stream_data(url: str, proxy_addr: OptionalStr = None, c
         api2 += "&a_bogus=" + a_bogus
         try:
             json_str2 = await async_req(url=api2, proxy_addr=proxy_addr, headers=headers)
+            if json_str2:
+                try:
+                    _probe = json.loads(json_str2)
+                except (TypeError, json.JSONDecodeError):
+                    _probe = {}
+                if isinstance(_probe, dict) and _probe.get('status_code') == 101 and headers.get('Cookie'):
+                    # 登录态 Cookie 在 App 接口上无效 (invalid session)，改用去掉登录态的 Cookie 重试一次
+                    retry_headers = {**headers, 'Cookie': strip_douyin_session_cookies(headers['Cookie'])}
+                    json_str2 = await async_req(url=api2, proxy_addr=proxy_addr, headers=retry_headers)
             if not json_str2:
                 raise Exception("it triggered risk control")
             json_data2 = json.loads(json_str2)['data']
