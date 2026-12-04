@@ -27,6 +27,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -345,8 +346,12 @@ def _ass_text_width(text: str, font_size: int = SUBTITLE_FONT_SIZE) -> float:
 def render_ass(records: list[dict], ass_path: str, max_lines: int = 4, duration: float = 5.0,
                mode: str = 'scroll', playres: tuple[int, int] = (1920, 1080),
                font_size: int = SUBTITLE_FONT_SIZE, types: tuple | list | None = None,
-               gift_min_diamond: float = 0.0, time_offset: float = 0.0) -> tuple[int, int]:
+               gift_min_diamond: float = 0.0, time_offset: float = 0.0,
+               time_window: tuple | list | None = None) -> tuple[int, int]:
     """把弹幕渲染成 ASS 字幕文件，返回 (写入条数, 丢弃条数)。
+
+    time_window=(起, 止) 时只写落在这段时间内的弹幕，并把时间轴平移成以「起」为 0 秒
+    （分段录制时每段视频各配一份字幕）。
 
     mode='scroll'：弹幕从画面右侧滚动到左侧（用 move 标签），多条在不同轨道上同时飘；
     mode='fixed'：固定在画面顶部，每条停留 duration 秒后换下一条。
@@ -434,6 +439,13 @@ def render_ass(records: list[dict], ass_path: str, max_lines: int = 4, duration:
                 dropped += 1
                 continue
         end = start + duration
+        if time_window is not None:
+            # 分段录制的某一段：只留与这一段有重叠的弹幕，时间轴平移到本段的 0 秒
+            window_start, window_end = float(time_window[0]), float(time_window[1])
+            if end <= window_start or start >= window_end:
+                continue
+            start = max(start - window_start, 0.0)
+            end = min(end - window_start, window_end - window_start)
         prefix = ''
         if scroll:
             text_width = _ass_text_width(text, font_size)
@@ -482,6 +494,82 @@ def render_ass_from_jsonl(jsonl_path: str, ass_path: str, max_lines: int = 4, du
     return render_ass(records, ass_path, max_lines, duration, mode, playres,
                       font_size=font_size, types=allowed, gift_min_diamond=gift_min_diamond,
                       time_offset=time_offset)
+
+
+# 分段录制的视频片段后缀：xxx_000.ts、xxx_001.mp4 …（转码后的 mp4 优先于还留在磁盘上的 ts）
+SEGMENT_VIDEO_EXTS = ('.mp4', '.ts', '.mkv', '.flv')
+# 开启"录制完成后自动将弹幕烧录到视频"时为 True：分段录制时额外保留整场一份的 xxx.ass，烧录按段切片要用
+keep_session_ass = False
+
+
+def _hidden_startup_info():
+    """Windows 下调用 ffprobe 时不弹出黑色控制台窗口。"""
+    if os.name != 'nt':
+        return None, 0
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 0
+    return startupinfo, subprocess.CREATE_NO_WINDOW
+
+
+def probe_media_duration(path: str) -> float:
+    """用 ffprobe 读取媒体文件时长（秒），失败返回 0。"""
+    startupinfo, creationflags = _hidden_startup_info()
+    try:
+        output = subprocess.check_output(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'default=noprint_wrappers=1:nokey=1', path],
+            stderr=subprocess.STDOUT, timeout=60, startupinfo=startupinfo, creationflags=creationflags)
+        return float(output.decode('utf-8', 'replace').strip() or 0)
+    except Exception as e:
+        logger.warning(f'读取视频时长失败: {path} ({e})')
+        return 0.0
+
+
+def segment_files(base_path: str) -> list:
+    """分段录制的视频片段（xxx_000.ts、xxx_001.mp4 …），按段号排序；不分段的录像返回空列表。"""
+    directory = os.path.dirname(base_path) or '.'
+    prefix = os.path.basename(base_path)
+    if not prefix or not os.path.isdir(directory):
+        return []
+    pattern = re.compile(re.escape(prefix) + r'_(\d+)\.([A-Za-z0-9]+)')
+    found = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            match = pattern.fullmatch(entry.name)
+            if match and entry.is_file():
+                ext = '.' + match.group(2).lower()
+                if ext not in SEGMENT_VIDEO_EXTS:
+                    continue
+                index = int(match.group(1))
+                # 同一段同时有 ts 与 mp4（转码中途）时取 mp4
+                if index not in found or SEGMENT_VIDEO_EXTS.index(ext) < SEGMENT_VIDEO_EXTS.index(found[index][0]):
+                    found[index] = (ext, entry.path)
+    return [found[index][1] for index in sorted(found)]
+
+
+def segment_durations(base_path: str) -> list:
+    """各分段视频的实际时长（秒），按段号排序；不分段，或任意一段读不出时长时返回空列表。"""
+    durations = []
+    for path in segment_files(base_path):
+        duration = probe_media_duration(path)
+        if duration <= 0:
+            return []
+        durations.append(duration)
+    return durations
+
+
+def subtitle_files(base_path: str) -> list:
+    """这一场录像已生成的字幕文件：整场一份的 xxx.srt / xxx.ass，或分段录制的 xxx_000.srt / xxx_000.ass …。"""
+    files = [base_path + ext for ext in ('.srt', '.ass') if os.path.exists(base_path + ext)]
+    if files:
+        return files
+    directory = os.path.dirname(base_path) or '.'
+    prefix = os.path.basename(base_path) + '_'
+    if os.path.isdir(directory):
+        files = sorted(entry.path for entry in os.scandir(directory)
+                       if entry.is_file() and entry.name.startswith(prefix) and entry.name.endswith(('.srt', '.ass')))
+    return files
 
 
 def clean_base_path(save_file_path: str) -> str:
@@ -996,37 +1084,71 @@ class DanmakuRecorder:
         self._write_subtitle_files(kept)
 
     def _write_subtitle_files(self, kept: list[dict]) -> None:
-        if 'srt' in self.formats:
-            self._write_srt(kept)
-        if 'ass' in self.formats:
-            self._write_ass(kept)
+        durations = segment_durations(self.base_path)
+        if durations:
+            self._write_segment_subtitles(kept, durations)
+            return
+        self._write_srt(kept)
+        self._write_ass(kept)
 
-    def _write_srt(self, records: list[dict]) -> None:
+    def _write_segment_subtitles(self, kept: list[dict], durations: list) -> None:
+        """分段录制：每一段视频配一份同名的 srt / ass（xxx_000.srt、xxx_001.ass …），时间轴各自从本段的 0 秒起。"""
+        window_start = 0.0
+        created = []
+        for index, duration in enumerate(durations):
+            window = (window_start, window_start + duration)
+            stem = f'{self.base_path}_{index:03d}'
+            if 'srt' in self.formats:
+                self._write_srt(kept, f'{stem}.srt', window)
+                created.append(f'{stem}.srt')
+            if 'ass' in self.formats:
+                self._write_ass(kept, f'{stem}.ass', window)
+                created.append(f'{stem}.ass')
+            window_start += duration
+        if keep_session_ass and 'ass' in self.formats:
+            # 烧录弹幕用的是整场一份的 ASS（录制结束后由 post_process_segments 按段切片）
+            self._write_ass(kept)
+        shown = ', '.join(os.path.basename(p) for p in created[:6]) + (', …' if len(created) > 6 else '')
+        logger.info(f'{self.anchor_name} 分段录制，已按每段视频生成同名弹幕字幕（共 {len(durations)} 段）: {shown}')
+
+    def _write_srt(self, records: list[dict], path: str | None = None,
+                   window: tuple | list | None = None) -> None:
+        """写 SRT 字幕。window=(起, 止) 时只写这段时间内的弹幕，时间轴平移成以「起」为 0 秒。"""
         lines = []
         display_duration = self.subtitle_duration
-        for index, r in enumerate(records, start=1):
+        for r in records:
             start = max(float(r.get('offset', 0) or 0) + self.time_offset, 0.0)
             end = start + display_duration
+            if window is not None:
+                if end <= window[0] or start >= window[1]:
+                    continue
+                start, end = max(start - window[0], 0.0), min(end - window[0], window[1] - window[0])
             text = subtitle_text(r)
-            lines.append(str(index))
+            lines.append(str(len(lines) // 4 + 1))
             lines.append(f'{_fmt_srt_time(start)} --> {_fmt_srt_time(end)}')
             lines.append(text)
             lines.append('')
-        with open(self.srt_path, 'w', encoding='utf-8') as f:
+        srt_path = path or self.srt_path
+        with open(srt_path, 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines))
-        logger.debug(f'弹幕字幕已生成: {self.srt_path}')
+        logger.debug(f'弹幕字幕已生成: {srt_path}')
 
-    def _write_ass(self, records: list[dict]) -> None:
-        """生成 ASS 字幕。默认走滚动飘屏，多轨道并发，具体渲染见 render_ass。"""
+    def _write_ass(self, records: list[dict], path: str | None = None,
+                   window: tuple | list | None = None) -> None:
+        """生成 ASS 字幕。默认走滚动飘屏，多轨道并发，具体渲染见 render_ass。
+
+        window=(起, 止) 时只写这段时间内的弹幕，时间轴平移成以「起」为 0 秒。
+        """
+        ass_path = path or self.ass_path
         written, dropped = render_ass(
-            records, self.ass_path, self.subtitle_max_lines, self.subtitle_duration,
+            records, ass_path, self.subtitle_max_lines, self.subtitle_duration,
             self.subtitle_mode, self.playres,
             font_size=self.subtitle_font_size,
             types=self.subtitle_types, gift_min_diamond=self.gift_min_diamond,
-            time_offset=self.time_offset,
+            time_offset=self.time_offset, time_window=window,
         )
         logger.debug(
-            f'弹幕 ASS 字幕已生成: {self.ass_path}'
+            f'弹幕 ASS 字幕已生成: {ass_path}'
             f'(写入 {written} 条，'
             + ('飘屏滚动' if self.subtitle_mode == 'scroll' else '顶部固定')
             + f'，最多 {self.subtitle_max_lines} 行'
@@ -1118,7 +1240,7 @@ def generate_missing_subtitles(jsonl_path: str, **options) -> bool:
     else:
         base_path = clean_base_path(jsonl_path)
     recorder = DanmakuRecorder(room_id='0', save_file_path=base_path + '.ts', cookie='-', **options)
-    if os.path.exists(recorder.srt_path) or os.path.exists(recorder.ass_path):
+    if subtitle_files(base_path):
         return False
     kept = recorder._subtitle_records(recorder._read_records())
     if not kept:

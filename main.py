@@ -806,7 +806,7 @@ def backfill_missing_danmaku_subtitles(download_root: str) -> None:
             if exit_recording:
                 return
             base_path = os.path.join(dirpath, name[:-len('.danmaku.jsonl')])
-            if any(os.path.exists(base_path + ext) for ext in ('.srt', '.ass')):
+            if danmaku.subtitle_files(base_path):
                 continue
             if danmaku.is_recording(base_path + '.ts'):
                 continue  # 这一场还在录
@@ -816,7 +816,8 @@ def backfill_missing_danmaku_subtitles(download_root: str) -> None:
                         subtitle_max_lines=danmaku_max_lines, subtitle_duration=danmaku_duration,
                         subtitle_mode=danmaku_mode, subtitle_types=danmaku_types,
                         gift_min_diamond=danmaku_gift_min_diamond, subtitle_font_size=danmaku_font_size):
-                    logger.info(f'已为未正常收尾的录像补生成弹幕字幕: {base_path}.srt / .ass')
+                    logger.info('已为未正常收尾的录像补生成弹幕字幕: '
+                                + ', '.join(os.path.basename(p) for p in danmaku.subtitle_files(base_path)))
             except Exception as e:
                 logger.warning(f'补生成弹幕字幕失败 {base_path}: {e}')
 
@@ -987,10 +988,10 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
             else:
                 process.send_signal(signal.SIGINT)
             process.wait()
-            if danmaku_key:
-                danmaku.stop_danmaku(danmaku_key)
             _remove_progress_file()
-            return True
+            # 不在这里直接返回：往下走正常收尾（生成弹幕字幕、按配置转码 / 烧录），
+            # 否则被注释或手动停止的录像会一直停在 .ts，得不到 mp4
+            break
         time.sleep(1)
 
     return_code = process.returncode
@@ -2596,6 +2597,8 @@ while True:
     try:
         # 弹幕整体提前/延后几秒：正值延后、负值提前，用来微调弹幕与画面的同步
         danmaku_time_offset = float(read_config_value(config, '录制设置', '弹幕时间偏移(秒)', "0"))
+        # 开启烧录时，分段录制要额外保留整场一份的 xxx.ass（烧录按段切片要用）
+        danmaku.keep_session_ass = danmaku_burn
     except (TypeError, ValueError):
         danmaku_time_offset = 0.0
     danmaku_reburn = options.get(read_config_value(
