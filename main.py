@@ -78,7 +78,7 @@ danmaku_formats = 'json,srt,ass'
 danmaku_burn = False
 danmaku_max_lines = 4
 danmaku_duration = 5.0
-danmaku_font_size = 40
+danmaku_font_size = 28
 danmaku_time_offset = 0.0
 script_path = os.path.split(os.path.realpath(sys.argv[0]))[0]
 # 允许用环境变量 DLR_CONFIG_DIR 指定配置目录（不设置则用程序目录下的 config），方便多个版本共用同一份配置
@@ -391,7 +391,7 @@ def ass_matching_video(ass_path: str, size: tuple[int, int] | None) -> tuple[str
         jsonl_path = ass_path[: -len('.ass')] + '.danmaku.jsonl'
     if not jsonl_path or not os.path.exists(jsonl_path):
         return ass_path, None
-    playres = (int(size[0]), int(size[1]))
+    playres = danmaku.normalize_playres(size)  # 高度按 1080 计，字号不随录像分辨率变化
     temp_path = f'{ass_path}.{playres[0]}x{playres[1]}.ass'
     try:
         written, _dropped = danmaku.render_ass_from_jsonl(
@@ -2243,6 +2243,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     x = x - 1
                     if loop_time:
                         print(f'\r{anchor_name}循环等待{x}秒 ', end="")
+                    # 收到停止请求（配置目录下的 stop.flag）时不再等完整个循环间隔，让程序尽快收尾退出
+                    if exit_recording:
+                        break
                     time.sleep(1)
                 if loop_time:
                     print('\r检测直播间中...', end="")
@@ -2591,16 +2594,20 @@ while True:
         danmaku_gift_min_diamond = 0.0
     danmaku_mode = '固定' if '固定' in str(read_config_value(config, '录制设置', '弹幕显示方式(滚动/固定)', "滚动")) else '滚动'
     try:
-        danmaku_font_size = max(12, int(read_config_value(config, '录制设置', '弹幕字号(像素)', "40")))
+        danmaku_font_size = max(12, int(read_config_value(config, '录制设置', '弹幕字号(像素)', "28")))
     except (TypeError, ValueError):
-        danmaku_font_size = 40
+        danmaku_font_size = 28
     try:
         # 弹幕整体提前/延后几秒：正值延后、负值提前，用来微调弹幕与画面的同步
         danmaku_time_offset = float(read_config_value(config, '录制设置', '弹幕时间偏移(秒)', "0"))
         # 开启烧录时，分段录制要额外保留整场一份的 xxx.ass（烧录按段切片要用）
         danmaku.keep_session_ass = danmaku_burn
+        # 字幕里是否显示发言人昵称（"昵称：内容"），默认不显示
+        danmaku.show_nickname = options.get(
+            read_config_value(config, '录制设置', '弹幕字幕显示昵称(是/否)', "否"), False)
     except (TypeError, ValueError):
         danmaku_time_offset = 0.0
+        danmaku.show_nickname = False
     danmaku_reburn = options.get(read_config_value(
         config, '录制设置', '启动时自动补烧遗漏的弹幕(是/否)', "是"), True)
     if danmaku_enabled and not danmaku_notice_shown:

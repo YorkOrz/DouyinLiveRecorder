@@ -287,11 +287,19 @@ SUBTITLE_PREFIX = {
 }
 
 
+# 字幕里是否带发言人昵称（"昵称：内容"）。由 main.py 按配置项「弹幕字幕显示昵称(是/否)」设置，默认不显示
+show_nickname = False
+
+
 def subtitle_text(record: dict) -> str:
     """字幕里显示的单行文本（带类型前缀）。stats 类没有发言人也就会有这个分支。"""
     prefix = SUBTITLE_PREFIX.get(record.get('type'), '')
-    body = f"{record.get('user', '')}：{record.get('content', '')}" if record.get('type') != 'stats' \
-        else record.get('content', '')
+    user = str(record.get('user') or '').strip()
+    content = str(record.get('content') or '')
+    if record.get('type') == 'stats' or not show_nickname or not user:
+        body = content
+    else:
+        body = f"{user}：{content}"
     return prefix + body
 
 
@@ -326,7 +334,7 @@ def ass_font_name() -> str:
     return 'WenQuanYi Micro Hei'
 
 
-SUBTITLE_FONT_SIZE = 40
+SUBTITLE_FONT_SIZE = 28  # 默认字号（按 1080p 画面计）
 _LINE_HEIGHT_RATIO = 1.45
 
 
@@ -356,8 +364,8 @@ def render_ass(records: list[dict], ass_path: str, max_lines: int = 4, duration:
     mode='scroll'：弹幕从画面右侧滚动到左侧（用 move 标签），多条在不同轨道上同时飘；
     mode='fixed'：固定在画面顶部，每条停留 duration 秒后换下一条。
 
-    playres 必须与最终视频的分辨率一致：libass 按 PlayRes 与实际画面的比例缩放，
-    宽高比对不上时字幕会被拉扁或拉长。
+    playres 的宽高比要与视频一致（libass 按 PlayRes 与实际画面的比例缩放，宽高比对不上时
+    字幕会被拉扁或拉长、滚动坐标也会偏）；高度统一按 1080 计，见 normalize_playres。
     """
     max_lines = max(1, int(max_lines or 4))
     duration = float(duration or 5.0)
@@ -557,6 +565,47 @@ def segment_durations(base_path: str) -> list:
             return []
         durations.append(duration)
     return durations
+
+def normalize_playres(size) -> tuple[int, int]:
+    """把视频的实际宽高换算成 ASS 的 PlayRes：高度统一为 1080，宽度按视频的宽高比缩放。
+
+    这样「弹幕字号」始终按 1080p 画面理解，与录像分辨率无关；同时 PlayRes 与画面宽高比一致，
+    竖屏直播的滚动坐标才是对的（固定用 1920x1080 时，竖屏画面上滚动的起点、终点都会偏）。
+    """
+    try:
+        width, height = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        return (1920, 1080)
+    if width <= 0 or height <= 0:
+        return (1920, 1080)
+    return (max(16, int(round(width * 1080 / height))), 1080)
+
+
+def probe_video_size(path: str):
+    """用 ffprobe 读取视频宽高 (宽, 高)，失败返回 None。"""
+    startupinfo, creationflags = _hidden_startup_info()
+    try:
+        output = subprocess.check_output(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+             '-of', 'csv=p=0', path],
+            stderr=subprocess.STDOUT, timeout=60, startupinfo=startupinfo, creationflags=creationflags)
+        width, height = output.decode('utf-8', 'replace').strip().splitlines()[0].split(',')[:2]
+        return int(width), int(height)
+    except Exception as e:
+        logger.warning(f'读取视频分辨率失败: {path} ({e})')
+        return None
+
+
+def video_playres(base_path: str, fallback=(1920, 1080)) -> tuple[int, int]:
+    """按这场录像的实际宽高确定 ASS 的 PlayRes；录像文件还没写出来或读取失败时用 fallback。"""
+    candidates = list(segment_files(base_path))
+    candidates += [base_path + ext for ext in SEGMENT_VIDEO_EXTS]
+    for path in candidates:
+        if os.path.isfile(path):
+            size = probe_video_size(path)
+            if size:
+                return normalize_playres(size)
+    return tuple(fallback)
 
 
 def subtitle_files(base_path: str) -> list:
@@ -1084,14 +1133,17 @@ class DanmakuRecorder:
         self._write_subtitle_files(kept)
 
     def _write_subtitle_files(self, kept: list[dict]) -> None:
+        # 字幕在录制结束时生成，这时视频文件已经写好：按它的实际宽高确定 ASS 的 PlayRes
+        # （竖屏直播用固定的 1920x1080 时，滚动坐标与画面对不上）
+        playres = video_playres(self.base_path, self.playres)
         durations = segment_durations(self.base_path)
         if durations:
-            self._write_segment_subtitles(kept, durations)
+            self._write_segment_subtitles(kept, durations, playres)
             return
         self._write_srt(kept)
-        self._write_ass(kept)
+        self._write_ass(kept, playres=playres)
 
-    def _write_segment_subtitles(self, kept: list[dict], durations: list) -> None:
+    def _write_segment_subtitles(self, kept: list[dict], durations: list, playres=(1920, 1080)) -> None:
         """分段录制：每一段视频配一份同名的 srt / ass（xxx_000.srt、xxx_001.ass …），时间轴各自从本段的 0 秒起。"""
         window_start = 0.0
         created = []
@@ -1102,12 +1154,12 @@ class DanmakuRecorder:
                 self._write_srt(kept, f'{stem}.srt', window)
                 created.append(f'{stem}.srt')
             if 'ass' in self.formats:
-                self._write_ass(kept, f'{stem}.ass', window)
+                self._write_ass(kept, f'{stem}.ass', window, playres)
                 created.append(f'{stem}.ass')
             window_start += duration
         if keep_session_ass and 'ass' in self.formats:
             # 烧录弹幕用的是整场一份的 ASS（录制结束后由 post_process_segments 按段切片）
-            self._write_ass(kept)
+            self._write_ass(kept, playres=playres)
         shown = ', '.join(os.path.basename(p) for p in created[:6]) + (', …' if len(created) > 6 else '')
         logger.info(f'{self.anchor_name} 分段录制，已按每段视频生成同名弹幕字幕（共 {len(durations)} 段）: {shown}')
 
@@ -1134,7 +1186,7 @@ class DanmakuRecorder:
         logger.debug(f'弹幕字幕已生成: {srt_path}')
 
     def _write_ass(self, records: list[dict], path: str | None = None,
-                   window: tuple | list | None = None) -> None:
+                   window: tuple | list | None = None, playres: tuple | list | None = None) -> None:
         """生成 ASS 字幕。默认走滚动飘屏，多轨道并发，具体渲染见 render_ass。
 
         window=(起, 止) 时只写这段时间内的弹幕，时间轴平移成以「起」为 0 秒。
@@ -1142,7 +1194,7 @@ class DanmakuRecorder:
         ass_path = path or self.ass_path
         written, dropped = render_ass(
             records, ass_path, self.subtitle_max_lines, self.subtitle_duration,
-            self.subtitle_mode, self.playres,
+            self.subtitle_mode, tuple(playres) if playres else self.playres,
             font_size=self.subtitle_font_size,
             types=self.subtitle_types, gift_min_diamond=self.gift_min_diamond,
             time_offset=self.time_offset, time_window=window,
